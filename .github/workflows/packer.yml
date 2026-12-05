@@ -133,3 +133,42 @@ jobs:
           update_ssm ap-southeast-2 "${AP_SOUTHEAST_2_AMI}"
           update_ssm ca-central-1   "${CA_CENTRAL_1_AMI}"
           update_ssm eu-west-3      "${EU_WEST_3_AMI}"
+
+      # Every push to main builds a new AMI and copies it to six regions, and
+      # nothing ever removed the old ones (~$0.10/month per snapshot, ~90 of
+      # them by December 2026). Run last, after SSM points at the new AMIs, so
+      # the AMI SSM references is never a deletion candidate.
+      - name: Prune old AMIs and snapshots
+        env:
+          KEEP_AMIS: "2" # newest N per region (the latest plus one to roll back to)
+        run: |
+          set -euo pipefail
+          prune_region() {
+            local region=$1 current
+            current=$(aws ssm get-parameter \
+              --name /vpn-wireguard/WIREGUARD_IMAGE \
+              --region "${region}" --query Parameter.Value --output text)
+            [ -n "${current}" ] || { echo "no SSM value in ${region}, refusing to prune"; return 1; }
+
+            # Names are wireguard-server-YYYY-MM-DD-HHMM, so a plain sort is
+            # chronological (CreationDate is the copy date, which is not).
+            aws ec2 describe-images --owners self --region "${region}" \
+              --filters 'Name=name,Values=wireguard-server-*' \
+              --query 'Images[].[Name,ImageId,BlockDeviceMappings[0].Ebs.SnapshotId]' \
+              --output text | sort | head -n "-${KEEP_AMIS}" |
+            while read -r name ami snap; do
+              if [ "${ami}" = "${current}" ]; then
+                echo "${region}: keeping ${ami} (${name}), it is the SSM value"
+                continue
+              fi
+              echo "${region}: removing ${ami} (${name}) and ${snap}"
+              aws ec2 deregister-image --image-id "${ami}" --region "${region}"
+              if [ "${snap}" != "None" ]; then
+                aws ec2 delete-snapshot --snapshot-id "${snap}" --region "${region}"
+              fi
+            done
+          }
+
+          for region in eu-west-1 us-east-1 eu-west-2 eu-north-1 ap-southeast-2 ca-central-1 eu-west-3; do
+            prune_region "${region}"
+          done
