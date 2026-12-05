@@ -71,7 +71,6 @@ jobs:
         run: |
           set -euo pipefail
           say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
-          decide() { echo "build=$1" >> "$GITHUB_OUTPUT"; say "$2"; exit 0; }
 
           # The newest AL2023 arm64 AMI on the highest kernel line. The build job
           # receives this exact ID, so what is built is what was checked.
@@ -79,27 +78,22 @@ jobs:
           echo "base_ami=${latest_base}" >> "$GITHUB_OUTPUT"
           say "Base AMI to build on: ${latest_base}"
 
-          if [ "${EVENT_NAME}" = push ]; then
-            decide true "Rebuild: the image definition changed (push to main)."
-          fi
-          if [ "${FORCE}" = true ]; then
-            decide true "Rebuild: forced from workflow_dispatch."
-          fi
-
           published=$(aws ssm get-parameter --name /vpn-wireguard/WIREGUARD_IMAGE \
             --region "${PRIMARY_REGION}" --query Parameter.Value --output text 2>/dev/null || true)
           built_from=""
           if [ -n "${published}" ]; then
+            # The backticks are JMESPath literals and must not be expanded by the shell.
+            # shellcheck disable=SC2016
             built_from=$(aws ec2 describe-images --image-ids "${published}" \
               --region "${PRIMARY_REGION}" \
               --query 'Images[0].Tags[?Key==`BaseAmiId`].Value | [0]' --output text 2>/dev/null || true)
           fi
-
           say "Published image: ${published:-none} (built from ${built_from:-unknown})"
-          if [ "${built_from}" = "${latest_base}" ]; then
-            decide false "Up to date: nothing to do."
-          fi
-          decide true "Rebuild: a newer base AMI or kernel is available (or the published image predates base-AMI tagging)."
+
+          decision=$(LATEST_BASE="${latest_base}" PUBLISHED="${published}" BUILT_FROM="${built_from}" \
+            bash scripts/decide-rebuild.sh)
+          echo "${decision}" | grep '^build=' >> "$GITHUB_OUTPUT"
+          say "$(echo "${decision}" | sed -n 's/^reason=//p')"
 
   build-and-distribute:
     name: Build, test and distribute WireGuard AMI
@@ -120,7 +114,7 @@ jobs:
           aws-region: ${{ env.PRIMARY_REGION }}
 
       - name: Setup packer
-        uses: hashicorp/setup-packer@main
+        uses: hashicorp/setup-packer@v3.4.0
         with:
           version: ${{ env.PRODUCT_VERSION }}
 
@@ -174,12 +168,14 @@ jobs:
           copy_ami eu-west-3      &
           wait
 
-          echo "US_EAST_1_AMI=$(cat /tmp/ami_us-east-1.txt)"         >> "$GITHUB_ENV"
-          echo "EU_WEST_2_AMI=$(cat /tmp/ami_eu-west-2.txt)"         >> "$GITHUB_ENV"
-          echo "EU_NORTH_1_AMI=$(cat /tmp/ami_eu-north-1.txt)"       >> "$GITHUB_ENV"
-          echo "AP_SOUTHEAST_2_AMI=$(cat /tmp/ami_ap-southeast-2.txt)" >> "$GITHUB_ENV"
-          echo "CA_CENTRAL_1_AMI=$(cat /tmp/ami_ca-central-1.txt)"   >> "$GITHUB_ENV"
-          echo "EU_WEST_3_AMI=$(cat /tmp/ami_eu-west-3.txt)"         >> "$GITHUB_ENV"
+          {
+            echo "US_EAST_1_AMI=$(cat /tmp/ami_us-east-1.txt)"
+            echo "EU_WEST_2_AMI=$(cat /tmp/ami_eu-west-2.txt)"
+            echo "EU_NORTH_1_AMI=$(cat /tmp/ami_eu-north-1.txt)"
+            echo "AP_SOUTHEAST_2_AMI=$(cat /tmp/ami_ap-southeast-2.txt)"
+            echo "CA_CENTRAL_1_AMI=$(cat /tmp/ami_ca-central-1.txt)"
+            echo "EU_WEST_3_AMI=$(cat /tmp/ami_eu-west-3.txt)"
+          } >> "$GITHUB_ENV"
 
       - name: Wait for AMIs to be available in all regions
         run: |
@@ -231,33 +227,5 @@ jobs:
         env:
           KEEP_AMIS: "2" # newest N per region (the latest plus one to roll back to)
         run: |
-          set -euo pipefail
-          prune_region() {
-            local region=$1 current
-            current=$(aws ssm get-parameter \
-              --name /vpn-wireguard/WIREGUARD_IMAGE \
-              --region "${region}" --query Parameter.Value --output text)
-            [ -n "${current}" ] || { echo "no SSM value in ${region}, refusing to prune"; return 1; }
-
-            # Names are wireguard-server-YYYY-MM-DD-HHMM, so a plain sort is
-            # chronological (CreationDate is the copy date, which is not).
-            aws ec2 describe-images --owners self --region "${region}" \
-              --filters 'Name=name,Values=wireguard-server-*' \
-              --query 'Images[].[Name,ImageId,BlockDeviceMappings[0].Ebs.SnapshotId]' \
-              --output text | sort | head -n "-${KEEP_AMIS}" |
-            while read -r name ami snap; do
-              if [ "${ami}" = "${current}" ]; then
-                echo "${region}: keeping ${ami} (${name}), it is the SSM value"
-                continue
-              fi
-              echo "${region}: removing ${ami} (${name}) and ${snap}"
-              aws ec2 deregister-image --image-id "${ami}" --region "${region}"
-              if [ "${snap}" != "None" ]; then
-                aws ec2 delete-snapshot --snapshot-id "${snap}" --region "${region}"
-              fi
-            done
-          }
-
-          for region in eu-west-1 us-east-1 eu-west-2 eu-north-1 ap-southeast-2 ca-central-1 eu-west-3; do
-            prune_region "${region}"
-          done
+          bash scripts/prune-amis.sh \
+            eu-west-1 us-east-1 eu-west-2 eu-north-1 ap-southeast-2 ca-central-1 eu-west-3

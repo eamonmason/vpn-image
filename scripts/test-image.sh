@@ -38,7 +38,7 @@ static_checks() {
   [ -f /opt/wireguard/wg0.conf.template ] || fail "/opt/wireguard/wg0.conf.template missing"
 
   modprobe wireguard || fail "the wireguard kernel module does not load on kernel $(uname -r)"
-  lsmod | grep -q '^wireguard' || fail "wireguard module is not loaded after modprobe"
+  grep -q '^wireguard' <<<"$(lsmod)" || fail "wireguard module is not loaded after modprobe"
 
   if systemctl is-enabled --quiet wg-quick@wg0 2>/dev/null; then
     fail "wg-quick@wg0 is enabled; it must only start after user-data renders the config"
@@ -92,9 +92,9 @@ SHIM
   pass "render-wg0.sh renders a valid config"
 
   timeout 60 wg-quick up wg0 || fail "wg-quick up wg0 failed (check the PostUp nft rules against this nftables version)"
-  wg show wg0 | grep -qF "${peer_pub}" || fail "the peer is not loaded on wg0"
+  grep -qF "${peer_pub}" <<<"$(wg show wg0)" || fail "the peer is not loaded on wg0"
   [ "$(wg show wg0 listen-port)" = 51820 ] || fail "wg0 is not listening on 51820"
-  ip -o -4 addr show dev wg0 | grep -q '10.0.0.1/24' || fail "wg0 does not have 10.0.0.1/24"
+  grep -q '10.0.0.1/24' <<<"$(ip -o -4 addr show dev wg0)" || fail "wg0 does not have 10.0.0.1/24"
   [ "$(cat /sys/class/net/wg0/mtu)" = 1420 ] || fail "wg0 MTU is not 1420"
   nft_rules=$(nft list table inet wireguard) || fail "the nft table 'inet wireguard' was not created"
   for needle in masquerade dnat maxseg; do

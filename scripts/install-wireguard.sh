@@ -9,7 +9,7 @@ yum -y install wireguard-tools nftables
 # fetch keys from SSM, render /etc/wireguard/wg0.conf and start wg-quick@wg0,
 # so the service is deliberately not enabled here.
 mkdir -p /opt/wireguard
-cd /tmp/provisioning-scripts
+cd /tmp/provisioning-scripts || exit 1
 install -m 644 wg0.conf.template /opt/wireguard/wg0.conf.template
 install -m 755 render-wg0.sh /opt/wireguard/render-wg0.sh
 
