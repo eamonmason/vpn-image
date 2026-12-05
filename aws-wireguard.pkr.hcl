@@ -1,7 +1,7 @@
 packer {
   required_plugins {
     amazon = {
-      version = ">= 0.0.2"
+      version = "~> 1.8"
       source  = "github.com/hashicorp/amazon"
     }
   }
@@ -11,26 +11,20 @@ locals {
   packerstarttime = formatdate("YYYY-MM-DD-hhmm", timestamp())
 }
 
-data "amazon-ami" "amazon-linux" {
-  filters = {
-    name                = "al2023-ami-2023*-arm64"
-    architecture        = "arm64"
-    root-device-type    = "ebs"
-    virtualization-type = "hvm"
-  }
-  owners      = ["amazon"]
-  most_recent = true
-}
-
-
 source "amazon-ebs" "al" {
   ami_name                                  = "wireguard-server-${local.packerstarttime}"
   instance_type                             = "${var.instance_type}"
   region                                    = "${var.region}"
-  source_ami                                = data.amazon-ami.amazon-linux.id
+  source_ami                                = var.source_ami
   ssh_username                              = "ec2-user"
   associate_public_ip_address               = true
   temporary_security_group_source_public_ip = true
+
+  # Recorded so the scheduled workflow can tell whether a newer Amazon Linux
+  # 2023 AMI (or kernel line) has been released since this image was built.
+  tags = {
+    BaseAmiId = var.source_ami
+  }
 }
 
 
@@ -52,6 +46,34 @@ build {
   provisioner "shell" {
     inline  = ["sudo /tmp/provisioning-scripts/install-wireguard.sh"]
     timeout = "5m"
+  }
+
+  # Compatibility gate. If any check fails the build fails before an AMI is
+  # created, so nothing is published. See scripts/test-image.sh.
+  provisioner "file" {
+    source      = "scripts/test-image.sh"
+    destination = "/home/ec2-user/test-image.sh"
+  }
+
+  provisioner "shell" {
+    inline  = ["sudo bash /home/ec2-user/test-image.sh pre-reboot"]
+    timeout = "5m"
+  }
+
+  provisioner "shell" {
+    inline            = ["sudo systemctl reboot"]
+    expect_disconnect = true
+  }
+
+  # Same checks again after a real reboot, plus a check that no key was baked in.
+  provisioner "shell" {
+    pause_before = "60s"
+    inline       = ["sudo bash /home/ec2-user/test-image.sh post-reboot"]
+    timeout      = "5m"
+  }
+
+  provisioner "shell" {
+    inline = ["rm -f /home/ec2-user/test-image.sh"]
   }
 
   post-processor "manifest" {

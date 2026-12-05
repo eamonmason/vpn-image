@@ -3,8 +3,14 @@
 Uses `packer` to build a keyless WireGuard AMI.
 
 ```sh
-packer build .
+packer build -var source_ami="$(bash scripts/resolve-base-ami.sh eu-west-1)" .
 ```
+
+`source_ami` is the base image: the newest Amazon Linux 2023 arm64 AMI on the
+**highest kernel line** (6.1 < 6.12 < 6.18, compared numerically), as resolved
+by `scripts/resolve-base-ami.sh`. CI resolves it once and passes the same ID to
+Packer. Local runs need AWS credentials Packer can read, e.g.
+`eval "$(aws configure export-credentials --format env)"`.
 
 No WireGuard keys are baked into the image. The AMI ships:
 
@@ -33,11 +39,70 @@ Packer creates a temporary security group that allows SSH only from the public
 IP of wherever it is run (`temporary_security_group_source_public_ip`), and
 deletes it after the build.
 
+## Tests
+
+```sh
+bash test/run-all.sh
+```
+
+Needs only `bash` and `python3` (no AWS, no Packer). It covers the logic that can
+do damage or silently drift:
+
+- `resolve-base-ami.sh`: highest kernel line wins, compared numerically;
+- `decide-rebuild.sh`: the truth table for "rebuild or skip";
+- `prune-amis.sh`: never deletes the AMI SSM points at, never acts on a region
+  whose SSM value it cannot read, honours `DRY_RUN=1`;
+- `render-wg0.sh` and the config template, against a stand-in for the aws CLI;
+- no WireGuard key committed;
+- the IAM role covers every AWS call the workflow makes (and its regions and SSM
+  parameter), which would have caught a missing `ssm:GetParameter` before merge;
+- nothing in CI follows a moving ref (`@main`, `:latest`, an unbounded plugin).
+
+`.github/workflows/ci.yml` runs these on every pull request, plus `actionlint`,
+`shellcheck`, `packer fmt` / `packer validate` and `cfn-lint`. None of it needs AWS
+credentials, because the packer workflow's OIDC role trusts only `main`. What a PR
+cannot test is the real image build: the compatibility gate in
+`scripts/test-image.sh` runs during that build on `main`.
+
+To preview what the prune step would remove without deleting anything:
+`DRY_RUN=1 KEEP_AMIS=2 bash scripts/prune-amis.sh eu-west-1 us-east-1 ...`
+(needs credentials that can read EC2 and SSM).
+
 ## CI (GitHub Actions)
 
-On every push to `main`, the `packer.yml` workflow builds an AMI named
-`wireguard-server-YYYY-MM-DD-HHMM` in `eu-west-1`, copies it to all VPN regions
-and updates `/vpn-wireguard/WIREGUARD_IMAGE` in each.
+The `packer.yml` workflow builds an AMI named `wireguard-server-YYYY-MM-DD-HHMM`
+in `eu-west-1`, copies it to all VPN regions and updates
+`/vpn-wireguard/WIREGUARD_IMAGE` in each. It runs:
+
+- **weekly (Mondays), but only if needed.** A `check` job resolves the newest
+  base AMI (highest kernel line first) and compares it with the `BaseAmiId` tag
+  on the currently published image; it skips the build if they match. A new
+  kernel line therefore triggers a rebuild, and the compatibility gate decides
+  whether it is published. `wireguard-tools` comes
+  from the AL2023 repository pinned to the base AMI's release, so a new
+  WireGuard package arrives with the next base AMI.
+- on a push to `main` that changes the image definition (`*.pkr.hcl`,
+  `scripts/`, or the workflow itself);
+- on demand from the Actions tab (**Run workflow**, optionally *force*).
+
+### Compatibility gate
+
+`scripts/test-image.sh` runs on the build instance *inside* the Packer build,
+before the AMI is created, once after install and once after a reboot. It
+renders a config with the real `render-wg0.sh` (using throwaway keys and a
+stand-in for the aws CLI), brings `wg0` up and down so the `PostUp` nftables
+rules are exercised against the new nftables, checks the kernel module,
+sysctls and that `wg-quick@wg0` is not enabled, and verifies no private key
+was baked in. If anything fails the build fails: no AMI is created, nothing is
+copied and SSM keeps pointing at the last good image. The run's failure
+notification is the signal to investigate.
+
+What it does **not** prove: an end-to-end tunnel with a real client, or the
+`vpn-deploy` user-data path. Run `vpn-deploy` against a new image once if you
+change anything those depend on.
+
+After publishing, the workflow prunes AMIs and snapshots older than the newest
+two in each region (never the one SSM points at).
 
 ### AWS authentication (GitHub OIDC)
 

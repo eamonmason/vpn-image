@@ -1,0 +1,78 @@
+name: ci
+
+# Fast checks that need no AWS credentials, so they can run on every pull request.
+# (The packer workflow's OIDC role trusts only main, so a PR cannot assume it. That
+# is deliberate and is why none of these checks touch AWS.)
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint workflows and scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # actionlint also runs shellcheck over every `run:` block in the workflows.
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+
+      - name: shellcheck
+        run: shellcheck -x scripts/*.sh test/*.sh
+
+  tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Run tests
+        run: bash test/run-all.sh
+
+  packer:
+    name: Packer fmt and validate
+    runs-on: ubuntu-latest
+    env:
+      PACKER_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup packer
+        uses: hashicorp/setup-packer@v3.4.0
+        with:
+          version: latest
+
+      - name: Packer init
+        run: packer init .
+
+      - name: Packer fmt
+        run: packer fmt -check -diff .
+
+      # source_ami is required; any well-formed value works because validate does
+      # not call AWS.
+      - name: Packer validate
+        run: packer validate -var source_ami=ami-00000000000000000 .
+
+  cfn:
+    name: Lint IAM template
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: cfn-lint
+        run: pipx run --spec cfn-lint==1.61.0 cfn-lint iam/github-oidc-role.yaml
