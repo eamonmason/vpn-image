@@ -2,8 +2,9 @@ name: packer
 
 # Rebuilds the WireGuard AMI when it needs it, without a manual push:
 #   - weekly, but only if Amazon has released a newer Amazon Linux 2023 AMI
-#     since the published image was built (wireguard-tools comes from the AL2023
-#     repository pinned to that release, so a new package arrives with it);
+#     (or a newer kernel line) since the published image was built.
+#     wireguard-tools comes from the AL2023 repository pinned to that release,
+#     so a new package arrives with it;
 #   - on a push to main that changes the image definition;
 #   - on demand (workflow_dispatch), optionally forced.
 # The image is published (copied to other regions, SSM updated) only if the
@@ -50,7 +51,11 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.decide.outputs.build }}
+      base_ami: ${{ steps.decide.outputs.base_ami }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6
         with:
@@ -58,7 +63,7 @@ jobs:
           role-session-name: vpn-image-check-${{ github.run_id }}
           aws-region: ${{ env.PRIMARY_REGION }}
 
-      - name: Compare the latest Amazon Linux 2023 AMI with the published image
+      - name: Compare the newest base AMI with the published image
         id: decide
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -68,20 +73,18 @@ jobs:
           say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
           decide() { echo "build=$1" >> "$GITHUB_OUTPUT"; say "$2"; exit 0; }
 
+          # The newest AL2023 arm64 AMI on the highest kernel line. The build job
+          # receives this exact ID, so what is built is what was checked.
+          latest_base=$(bash scripts/resolve-base-ami.sh "${PRIMARY_REGION}" 2> >(tee -a "$GITHUB_STEP_SUMMARY" >&2))
+          echo "base_ami=${latest_base}" >> "$GITHUB_OUTPUT"
+          say "Base AMI to build on: ${latest_base}"
+
           if [ "${EVENT_NAME}" = push ]; then
             decide true "Rebuild: the image definition changed (push to main)."
           fi
           if [ "${FORCE}" = true ]; then
             decide true "Rebuild: forced from workflow_dispatch."
           fi
-
-          # Same filter as the amazon-ami data source in aws-wireguard.pkr.hcl.
-          latest_base=$(aws ec2 describe-images --owners amazon --region "${PRIMARY_REGION}" \
-            --filters 'Name=name,Values=al2023-ami-2023*-arm64' \
-                      'Name=architecture,Values=arm64' \
-                      'Name=root-device-type,Values=ebs' \
-                      'Name=virtualization-type,Values=hvm' \
-            --query 'sort_by(Images,&CreationDate)[-1].ImageId' --output text)
 
           published=$(aws ssm get-parameter --name /vpn-wireguard/WIREGUARD_IMAGE \
             --region "${PRIMARY_REGION}" --query Parameter.Value --output text 2>/dev/null || true)
@@ -92,12 +95,11 @@ jobs:
               --query 'Images[0].Tags[?Key==`BaseAmiId`].Value | [0]' --output text 2>/dev/null || true)
           fi
 
-          say "Latest Amazon Linux 2023 arm64 AMI: ${latest_base}"
           say "Published image: ${published:-none} (built from ${built_from:-unknown})"
           if [ "${built_from}" = "${latest_base}" ]; then
             decide false "Up to date: nothing to do."
           fi
-          decide true "Rebuild: a newer base AMI exists (or the published image predates base-AMI tagging)."
+          decide true "Rebuild: a newer base AMI or kernel is available (or the published image predates base-AMI tagging)."
 
   build-and-distribute:
     name: Build, test and distribute WireGuard AMI
@@ -129,6 +131,7 @@ jobs:
         run: |
           packer validate \
             -var region=${{ env.PRIMARY_REGION }} \
+            -var source_ami=${{ needs.check.outputs.base_ami }} \
             .
 
       # The compatibility checks (scripts/test-image.sh) run inside this build,
@@ -139,6 +142,7 @@ jobs:
         run: |
           packer build \
             -var region=${{ env.PRIMARY_REGION }} \
+            -var source_ami=${{ needs.check.outputs.base_ami }} \
             -color=false -on-error=cleanup .
 
       - name: Extract primary AMI ID

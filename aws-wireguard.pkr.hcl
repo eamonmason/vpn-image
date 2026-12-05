@@ -11,37 +11,19 @@ locals {
   packerstarttime = formatdate("YYYY-MM-DD-hhmm", timestamp())
 }
 
-data "amazon-ami" "amazon-linux" {
-  # Without this the lookup uses the shell's default region (AWS_REGION), which
-  # can differ from var.region and return an AMI ID that does not exist where the
-  # build runs. CI only worked because it sets AWS_REGION to the same region.
-  region = var.region
-
-  filters = {
-    name                = "al2023-ami-2023*-arm64"
-    architecture        = "arm64"
-    root-device-type    = "ebs"
-    virtualization-type = "hvm"
-  }
-  owners      = ["amazon"]
-  most_recent = true
-}
-
-
 source "amazon-ebs" "al" {
   ami_name                                  = "wireguard-server-${local.packerstarttime}"
   instance_type                             = "${var.instance_type}"
   region                                    = "${var.region}"
-  source_ami                                = data.amazon-ami.amazon-linux.id
+  source_ami                                = var.source_ami
   ssh_username                              = "ec2-user"
   associate_public_ip_address               = true
   temporary_security_group_source_public_ip = true
 
   # Recorded so the scheduled workflow can tell whether a newer Amazon Linux
-  # 2023 AMI has been released since this image was built.
+  # 2023 AMI (or kernel line) has been released since this image was built.
   tags = {
-    BaseAmiId   = data.amazon-ami.amazon-linux.id
-    BaseAmiName = data.amazon-ami.amazon-linux.name
+    BaseAmiId = var.source_ami
   }
 }
 

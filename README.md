@@ -3,8 +3,14 @@
 Uses `packer` to build a keyless WireGuard AMI.
 
 ```sh
-packer build .
+packer build -var source_ami="$(bash scripts/resolve-base-ami.sh eu-west-1)" .
 ```
+
+`source_ami` is the base image: the newest Amazon Linux 2023 arm64 AMI on the
+**highest kernel line** (6.1 < 6.12 < 6.18, compared numerically), as resolved
+by `scripts/resolve-base-ami.sh`. CI resolves it once and passes the same ID to
+Packer. Local runs need AWS credentials Packer can read, e.g.
+`eval "$(aws configure export-credentials --format env)"`.
 
 No WireGuard keys are baked into the image. The AMI ships:
 
@@ -39,9 +45,11 @@ The `packer.yml` workflow builds an AMI named `wireguard-server-YYYY-MM-DD-HHMM`
 in `eu-west-1`, copies it to all VPN regions and updates
 `/vpn-wireguard/WIREGUARD_IMAGE` in each. It runs:
 
-- **weekly (Mondays), but only if needed.** A `check` job compares the newest
-  Amazon Linux 2023 arm64 AMI with the `BaseAmiId` tag on the currently
-  published image and skips the build if they match. `wireguard-tools` comes
+- **weekly (Mondays), but only if needed.** A `check` job resolves the newest
+  base AMI (highest kernel line first) and compares it with the `BaseAmiId` tag
+  on the currently published image; it skips the build if they match. A new
+  kernel line therefore triggers a rebuild, and the compatibility gate decides
+  whether it is published. `wireguard-tools` comes
   from the AL2023 repository pinned to the base AMI's release, so a new
   WireGuard package arrives with the next base AMI.
 - on a push to `main` that changes the image definition (`*.pkr.hcl`,
