@@ -1,25 +1,109 @@
 name: packer
 
+# Rebuilds the WireGuard AMI when it needs it, without a manual push:
+#   - weekly, but only if Amazon has released a newer Amazon Linux 2023 AMI
+#     since the published image was built (wireguard-tools comes from the AL2023
+#     repository pinned to that release, so a new package arrives with it);
+#   - on a push to main that changes the image definition;
+#   - on demand (workflow_dispatch), optionally forced.
+# The image is published (copied to other regions, SSM updated) only if the
+# compatibility checks in scripts/test-image.sh pass during the Packer build.
 on:
   push:
     branches:
       - main
+    paths:
+      - aws-wireguard.pkr.hcl
+      - variables.pkr.hcl
+      - scripts/**
+      - .github/workflows/packer.yml
+  schedule:
+    - cron: "23 5 * * 1" # Mondays 05:23 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the base AMI has not changed
+        type: boolean
+        default: false
 
 # id-token: write lets the job mint a GitHub OIDC token, which
 # configure-aws-credentials exchanges for short-lived credentials on the
 # vpn-image-packer role (see iam/github-oidc-role.yaml). No AWS keys are stored.
+# Scheduled and manual runs on the default branch present the same
+# repo:...:ref:refs/heads/main subject as a push to main.
 permissions:
   id-token: write
   contents: read
+
+# One run at a time: two overlapping runs would race on SSM and on pruning.
+concurrency:
+  group: packer
+  cancel-in-progress: false
 
 env:
   PRODUCT_VERSION: "latest"
   PRIMARY_REGION: eu-west-1
 
 jobs:
-  build-and-distribute:
+  check:
+    name: Is a rebuild needed?
     runs-on: ubuntu-latest
-    name: Build and distribute WireGuard AMI
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-session-name: vpn-image-check-${{ github.run_id }}
+          aws-region: ${{ env.PRIMARY_REGION }}
+
+      - name: Compare the latest Amazon Linux 2023 AMI with the published image
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          decide() { echo "build=$1" >> "$GITHUB_OUTPUT"; say "$2"; exit 0; }
+
+          if [ "${EVENT_NAME}" = push ]; then
+            decide true "Rebuild: the image definition changed (push to main)."
+          fi
+          if [ "${FORCE}" = true ]; then
+            decide true "Rebuild: forced from workflow_dispatch."
+          fi
+
+          # Same filter as the amazon-ami data source in aws-wireguard.pkr.hcl.
+          latest_base=$(aws ec2 describe-images --owners amazon --region "${PRIMARY_REGION}" \
+            --filters 'Name=name,Values=al2023-ami-2023*-arm64' \
+                      'Name=architecture,Values=arm64' \
+                      'Name=root-device-type,Values=ebs' \
+                      'Name=virtualization-type,Values=hvm' \
+            --query 'sort_by(Images,&CreationDate)[-1].ImageId' --output text)
+
+          published=$(aws ssm get-parameter --name /vpn-wireguard/WIREGUARD_IMAGE \
+            --region "${PRIMARY_REGION}" --query Parameter.Value --output text 2>/dev/null || true)
+          built_from=""
+          if [ -n "${published}" ]; then
+            built_from=$(aws ec2 describe-images --image-ids "${published}" \
+              --region "${PRIMARY_REGION}" \
+              --query 'Images[0].Tags[?Key==`BaseAmiId`].Value | [0]' --output text 2>/dev/null || true)
+          fi
+
+          say "Latest Amazon Linux 2023 arm64 AMI: ${latest_base}"
+          say "Published image: ${published:-none} (built from ${built_from:-unknown})"
+          if [ "${built_from}" = "${latest_base}" ]; then
+            decide false "Up to date: nothing to do."
+          fi
+          decide true "Rebuild: a newer base AMI exists (or the published image predates base-AMI tagging)."
+
+  build-and-distribute:
+    name: Build, test and distribute WireGuard AMI
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
@@ -47,23 +131,21 @@ jobs:
             -var region=${{ env.PRIMARY_REGION }} \
             .
 
-      - name: Packer build
+      # The compatibility checks (scripts/test-image.sh) run inside this build,
+      # before the AMI is created. If one fails there is no AMI to publish and
+      # every later step is skipped. -on-error=cleanup (not abort) terminates the
+      # build instance on failure; abort would leave a running instance behind.
+      - name: Packer build (includes compatibility checks)
         run: |
           packer build \
             -var region=${{ env.PRIMARY_REGION }} \
-            -color=false -on-error=abort .
+            -color=false -on-error=cleanup .
 
-      - name: Extract primary AMI ID and update SSM in primary region
+      - name: Extract primary AMI ID
         run: |
           PRIMARY_AMI_ID=$(jq -r '.builds[-1].artifact_id' manifest.json | cut -d: -f2)
           echo "PRIMARY_AMI_ID=${PRIMARY_AMI_ID}" >> "$GITHUB_ENV"
           echo "Primary region AMI: ${PRIMARY_AMI_ID}"
-          aws ssm put-parameter \
-            --name /vpn-wireguard/WIREGUARD_IMAGE \
-            --value "${PRIMARY_AMI_ID}" \
-            --type String \
-            --overwrite \
-            --region ${{ env.PRIMARY_REGION }}
 
       - name: Copy AMI to all other regions in parallel
         run: |
@@ -113,7 +195,10 @@ jobs:
           wait_for_ami eu-west-3      "${EU_WEST_3_AMI}"      &
           wait
 
-      - name: Update SSM in all other regions
+      # Publish last, and the primary region last of all: the check job reads the
+      # primary-region parameter to decide whether a rebuild is needed, so a
+      # partial failure here leaves it looking out of date and the next run retries.
+      - name: Publish - update SSM in all regions
         run: |
           update_ssm() {
             local region=$1
@@ -133,11 +218,11 @@ jobs:
           update_ssm ap-southeast-2 "${AP_SOUTHEAST_2_AMI}"
           update_ssm ca-central-1   "${CA_CENTRAL_1_AMI}"
           update_ssm eu-west-3      "${EU_WEST_3_AMI}"
+          update_ssm "${PRIMARY_REGION}" "${PRIMARY_AMI_ID}"
 
-      # Every push to main builds a new AMI and copies it to six regions, and
-      # nothing ever removed the old ones (~$0.10/month per snapshot, ~90 of
-      # them by December 2026). Run last, after SSM points at the new AMIs, so
-      # the AMI SSM references is never a deletion candidate.
+      # Every rebuild adds an AMI + snapshot per region (~$0.10/month each) and
+      # nothing removed the old ones (~90 of them by December 2026). Runs after
+      # SSM points at the new AMIs, and never deletes the AMI SSM references.
       - name: Prune old AMIs and snapshots
         env:
           KEEP_AMIS: "2" # newest N per region (the latest plus one to roll back to)

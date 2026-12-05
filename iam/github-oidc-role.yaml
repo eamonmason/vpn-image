@@ -95,9 +95,14 @@ Resources:
                       - ap-southeast-2
                       - ca-central-1
                       - eu-west-3
+              # PutParameter publishes the new AMI. GetParameter lets the workflow
+              # read the published AMI (to decide whether a rebuild is needed, and
+              # so the prune step never deletes the AMI SSM points at).
               - Sid: PublishAmiId
                 Effect: Allow
-                Action: ssm:PutParameter
+                Action:
+                  - ssm:PutParameter
+                  - ssm:GetParameter
                 Resource: !Sub arn:aws:ssm:*:${AWS::AccountId}:parameter/vpn-wireguard/WIREGUARD_IMAGE
 
 Outputs:

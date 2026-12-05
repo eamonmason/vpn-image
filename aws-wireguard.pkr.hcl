@@ -12,6 +12,11 @@ locals {
 }
 
 data "amazon-ami" "amazon-linux" {
+  # Without this the lookup uses the shell's default region (AWS_REGION), which
+  # can differ from var.region and return an AMI ID that does not exist where the
+  # build runs. CI only worked because it sets AWS_REGION to the same region.
+  region = var.region
+
   filters = {
     name                = "al2023-ami-2023*-arm64"
     architecture        = "arm64"
@@ -31,6 +36,13 @@ source "amazon-ebs" "al" {
   ssh_username                              = "ec2-user"
   associate_public_ip_address               = true
   temporary_security_group_source_public_ip = true
+
+  # Recorded so the scheduled workflow can tell whether a newer Amazon Linux
+  # 2023 AMI has been released since this image was built.
+  tags = {
+    BaseAmiId   = data.amazon-ami.amazon-linux.id
+    BaseAmiName = data.amazon-ami.amazon-linux.name
+  }
 }
 
 
@@ -52,6 +64,34 @@ build {
   provisioner "shell" {
     inline  = ["sudo /tmp/provisioning-scripts/install-wireguard.sh"]
     timeout = "5m"
+  }
+
+  # Compatibility gate. If any check fails the build fails before an AMI is
+  # created, so nothing is published. See scripts/test-image.sh.
+  provisioner "file" {
+    source      = "scripts/test-image.sh"
+    destination = "/home/ec2-user/test-image.sh"
+  }
+
+  provisioner "shell" {
+    inline  = ["sudo bash /home/ec2-user/test-image.sh pre-reboot"]
+    timeout = "5m"
+  }
+
+  provisioner "shell" {
+    inline            = ["sudo systemctl reboot"]
+    expect_disconnect = true
+  }
+
+  # Same checks again after a real reboot, plus a check that no key was baked in.
+  provisioner "shell" {
+    pause_before = "60s"
+    inline       = ["sudo bash /home/ec2-user/test-image.sh post-reboot"]
+    timeout      = "5m"
+  }
+
+  provisioner "shell" {
+    inline = ["rm -f /home/ec2-user/test-image.sh"]
   }
 
   post-processor "manifest" {

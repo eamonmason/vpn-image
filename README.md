@@ -35,9 +35,37 @@ deletes it after the build.
 
 ## CI (GitHub Actions)
 
-On every push to `main`, the `packer.yml` workflow builds an AMI named
-`wireguard-server-YYYY-MM-DD-HHMM` in `eu-west-1`, copies it to all VPN regions
-and updates `/vpn-wireguard/WIREGUARD_IMAGE` in each.
+The `packer.yml` workflow builds an AMI named `wireguard-server-YYYY-MM-DD-HHMM`
+in `eu-west-1`, copies it to all VPN regions and updates
+`/vpn-wireguard/WIREGUARD_IMAGE` in each. It runs:
+
+- **weekly (Mondays), but only if needed.** A `check` job compares the newest
+  Amazon Linux 2023 arm64 AMI with the `BaseAmiId` tag on the currently
+  published image and skips the build if they match. `wireguard-tools` comes
+  from the AL2023 repository pinned to the base AMI's release, so a new
+  WireGuard package arrives with the next base AMI.
+- on a push to `main` that changes the image definition (`*.pkr.hcl`,
+  `scripts/`, or the workflow itself);
+- on demand from the Actions tab (**Run workflow**, optionally *force*).
+
+### Compatibility gate
+
+`scripts/test-image.sh` runs on the build instance *inside* the Packer build,
+before the AMI is created, once after install and once after a reboot. It
+renders a config with the real `render-wg0.sh` (using throwaway keys and a
+stand-in for the aws CLI), brings `wg0` up and down so the `PostUp` nftables
+rules are exercised against the new nftables, checks the kernel module,
+sysctls and that `wg-quick@wg0` is not enabled, and verifies no private key
+was baked in. If anything fails the build fails: no AMI is created, nothing is
+copied and SSM keeps pointing at the last good image. The run's failure
+notification is the signal to investigate.
+
+What it does **not** prove: an end-to-end tunnel with a real client, or the
+`vpn-deploy` user-data path. Run `vpn-deploy` against a new image once if you
+change anything those depend on.
+
+After publishing, the workflow prunes AMIs and snapshots older than the newest
+two in each region (never the one SSM points at).
 
 ### AWS authentication (GitHub OIDC)
 
