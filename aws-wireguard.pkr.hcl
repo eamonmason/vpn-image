@@ -39,8 +39,15 @@ build {
   }
 
   provisioner "file" {
-    sources     = ["scripts/install-wireguard.sh", "scripts/wg0.conf.template", "scripts/render-wg0.sh"]
+    sources     = ["scripts/install-wireguard.sh", "scripts/wg0.conf.template", "scripts/render-wg0.sh", "scripts/install-amneziawg.sh", "scripts/awg0.sh", "scripts/awg0.service"]
     destination = "/tmp/provisioning-scripts/"
+  }
+
+  # Before install-wireguard.sh, which deletes the provisioning directory.
+  # Compiles from source, so it needs longer than the other steps.
+  provisioner "shell" {
+    inline  = ["sudo bash /tmp/provisioning-scripts/install-amneziawg.sh"]
+    timeout = "15m"
   }
 
   provisioner "shell" {

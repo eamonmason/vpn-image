@@ -20,6 +20,11 @@ No WireGuard keys are baked into the image. The AMI ships:
 - `/opt/wireguard/render-wg0.sh` — run by EC2 user-data at boot; fetches keys
   and settings from SSM Parameter Store, renders `/etc/wireguard/wg0.conf` and
   validates it
+- AmneziaWG, a disguised version of WireGuard for networks that block WireGuard:
+  `/opt/wireguard/amneziawg-go`, `/opt/wireguard/awg` and `awg0.service`, built from
+  pinned upstream commits by `scripts/install-amneziawg.sh`
+- `/opt/wireguard/awg0.sh` — `awg0.sh start` is run by EC2 user-data at boot; fetches
+  the AmneziaWG config from SSM and starts `awg0` beside `wg0`
 
 The renderer reads these parameters from the central region (`eu-west-1` by
 default, override with `SSM_REGION`):
@@ -29,6 +34,10 @@ default, override with `SSM_REGION`):
 | `/vpn-wireguard/SERVER_PRIVATE_KEY` | SecureString | Server WireGuard private key                                |
 | `/vpn-wireguard/CLIENT_PEERS`       | String       | One peer per line: `<device-public-key>,<allowed-ip/32>`    |
 | `/vpn-wireguard/MTU`                | String       | Tunnel MTU (optional, defaults to 1420)                     |
+| `/vpn-wireguard/AWG_SERVER_CONFIG`  | SecureString | AmneziaWG server config (optional; without it `awg0` is off) |
+
+`AWG_SERVER_CONFIG` is written by `scripts/amneziawg-devices.sh` in the vpn-deploy
+repo.
 
 The `wg-quick@wg0` service is intentionally not enabled in the image; user-data
 starts it after rendering succeeds (see the vpn-deploy repo). Because the image
@@ -53,6 +62,8 @@ do damage or silently drift:
 - `prune-amis.sh`: never deletes the AMI SSM points at, never acts on a region
   whose SSM value it cannot read, honours `DRY_RUN=1`;
 - `render-wg0.sh` and the config template, against a stand-in for the aws CLI;
+- `awg0.sh start`: does nothing when AmneziaWG is not set up, and fails cleanly when
+  the config cannot be read;
 - no WireGuard key committed;
 - the IAM role covers every AWS call the workflow makes (and its regions and SSM
   parameter), which would have caught a missing `ssm:GetParameter` before merge;
@@ -93,7 +104,8 @@ renders a config with the real `render-wg0.sh` (using throwaway keys and a
 stand-in for the aws CLI), brings `wg0` up and down so the `PostUp` nftables
 rules are exercised against the new nftables, checks the kernel module,
 sysctls and that `wg-quick@wg0` is not enabled, and verifies no private key
-was baked in. If anything fails the build fails: no AMI is created, nothing is
+was baked in. It also starts `awg0.service` and connects a real AmneziaWG client
+to it from a separate network namespace. If anything fails the build fails: no AMI is created, nothing is
 copied and SSM keeps pointing at the last good image. The run's failure
 notification is the signal to investigate.
 
