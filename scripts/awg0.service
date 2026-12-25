@@ -1,7 +1,6 @@
 [Unit]
 Description=AmneziaWG tunnel (awg0)
-After=network-online.target
-Wants=network-online.target
+After=network.target
 ConditionPathExists=/etc/wireguard/awg0.conf
 
 [Service]
