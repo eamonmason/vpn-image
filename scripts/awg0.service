@@ -1,0 +1,16 @@
+[Unit]
+Description=AmneziaWG tunnel (awg0)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/wireguard/awg0.conf
+
+[Service]
+Environment=LOG_LEVEL=error
+ExecStart=/opt/wireguard/amneziawg-go -f awg0
+ExecStartPost=/opt/wireguard/awg0.sh configure
+ExecStopPost=/opt/wireguard/awg0.sh teardown
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
